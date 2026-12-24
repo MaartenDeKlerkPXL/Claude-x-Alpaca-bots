@@ -8,7 +8,9 @@ Strategie:
   - Verkoop wat niet meer in de top 2 staat, koop de nieuwe top 2 (elk de helft van het budget).
   - Dit gebeurt 1x per maand: bij de eerste run van een nieuwe maand.
 
-Draait elke werkdag 1x, maar handelt alleen als er deze maand nog niet gehandeld is.
+Draait elke werkdag 1x, maar kijkt maar 1x per maand naar de ranglijst (onthouden in state.json).
+v2 (dec 2026): eerder keek hij elke dag opnieuw zolang er die maand nog niet gehandeld was,
+waardoor hij midden in de maand kon wisselen.
 Benodigd: alleen Python 3 (geen extra pakketten).
 """
 
@@ -37,6 +39,7 @@ SECRET = os.environ.get("ALPACA_SECRET", "")
 TRADE_URL = "https://paper-api.alpaca.markets"   # Vast: kan geen echt geld gebruiken
 DATA_URL = "https://data.alpaca.markets"
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sectorrotatie_log.csv")
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
 
 def api(method, url, body=None):
@@ -94,6 +97,24 @@ def traded_this_month():
     return any(float(o.get("filled_qty") or 0) > 0 for o in (api("GET", f"{TRADE_URL}/v2/orders?{q}") or []))
 
 
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
+
+
+def already_checked(state, month, traded):
+    """Deze maand al bekeken (of al gehandeld)? Dan niets doen tot volgende maand."""
+    return state.get("maand") == month or traded
+
+
 def log(actie, sym, detail):
     nieuw = not os.path.exists(LOG_FILE)
     with open(LOG_FILE, "a") as f:
@@ -114,16 +135,22 @@ def main():
     ranked = ranking(closes_per_sector())
     print("Top 3 maanden:", ", ".join(f"{s} {SECTORS[s]} {r:+.1%}" for s, r in ranked[:5]))
 
-    if traded_this_month() and not DRY_RUN:
-        print("Deze maand al gewisseld. Volgende keer bij de eerste run van volgende maand.")
+    month = date.today().strftime("%Y-%m")
+    state = load_state()
+    if not DRY_RUN and already_checked(state, month, traded_this_month()):
+        print("Deze maand al bekeken. Volgende keer bij de eerste run van volgende maand.")
         return
 
     positions = api("GET", f"{TRADE_URL}/v2/positions") or []
     holdings = {p["symbol"] for p in positions if p["symbol"] in SECTORS}
     sell, buy, target = decide(ranked, holdings)
     print(f"Nu in bezit: {', '.join(sorted(holdings)) or 'niets'}. Doel: {', '.join(target) or 'cash'}.")
+    if not DRY_RUN:
+        state["maand"] = month          # deze maand bekeken: tot volgende maand niet opnieuw kijken
     if not sell and not buy:
         print("Niets te doen: de top staat er al.")
+        if not DRY_RUN:
+            save_state(state)
         return
 
     for sym in sell:
@@ -141,6 +168,8 @@ def main():
                 "side": "buy", "type": "market", "time_in_force": "day",
             })
         log("koop", sym, f"{r:+.1%} in 3 maanden")
+    if not DRY_RUN:
+        save_state(state)
 
 
 if __name__ == "__main__":
